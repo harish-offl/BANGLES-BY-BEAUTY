@@ -217,8 +217,10 @@ export interface Order {
   total_amount: number;
   total_amount_paise?: number;
   notes: string | null;
+  idempotency_key?: string | null;
   razorpay_order_id?: string | null;
   razorpay_payment_id?: string | null;
+  payment_method?: string | null;
   tracking_number?: string | null;
   courier_name?: string | null;
   courier_tracking_url?: string | null;

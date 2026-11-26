@@ -7,16 +7,21 @@ export async function updateOrderPayment(input: {
   razorpay_order_id: string;
   razorpay_payment_id: string;
   status: "paid" | "failed" | "refunded" | "partially_refunded";
+  paymentMethod?: string | null;
 }): Promise<Order | null> {
   const supabase = getServiceRoleClient();
+  const updatePayload: Record<string, unknown> = {
+    razorpay_payment_id: input.razorpay_payment_id,
+    payment_status: input.status,
+    status: input.status === "paid" ? "confirmed" : input.status,
+    updated_at: new Date().toISOString(),
+  };
+  if (input.paymentMethod !== undefined) {
+    updatePayload.payment_method = input.paymentMethod;
+  }
   const { data, error } = await supabase
     .from("orders")
-    .update({
-      razorpay_payment_id: input.razorpay_payment_id,
-      payment_status: input.status,
-      status: input.status === "paid" ? "confirmed" : input.status,
-      updated_at: new Date().toISOString(),
-    })
+    .update(updatePayload)
     .eq("razorpay_order_id", input.razorpay_order_id)
     .eq("payment_status", "pending") // idempotent: only transition from pending
     .select("*, items:order_items(*)")

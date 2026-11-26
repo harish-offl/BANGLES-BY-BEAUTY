@@ -13,7 +13,6 @@ const STATIC_ROUTES: {
   { path: "/", priority: 1, changeFrequency: "weekly" },
   { path: "/shop", priority: 0.9, changeFrequency: "daily" },
   { path: "/collections", priority: 0.8, changeFrequency: "weekly" },
-  { path: "/gallery", priority: 0.6, changeFrequency: "monthly" },
   { path: "/about", priority: 0.5, changeFrequency: "monthly" },
   { path: "/contact", priority: 0.5, changeFrequency: "monthly" },
   { path: "/customize", priority: 0.6, changeFrequency: "monthly" },

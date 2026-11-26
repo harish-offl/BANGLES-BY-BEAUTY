@@ -29,6 +29,8 @@ import type {
 import type {
   CatalogDriver,
   OrderInput,
+  PaymentConfirmationInput,
+  PaymentDetailsInput,
   ProductColourInput,
   ProductVariantInput,
 } from "./driver";
@@ -553,6 +555,12 @@ export const localDriver: CatalogDriver = {
 
   async createOrder(input: OrderInput): Promise<Order> {
     const orders = readOrders();
+    if (input.idempotencyKey) {
+      const existing = orders.find(
+        (order) => order.idempotency_key === input.idempotencyKey,
+      );
+      if (existing) return existing;
+    }
     const timestamp = now();
     const id = `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const order: Order = {
@@ -571,6 +579,7 @@ export const localDriver: CatalogDriver = {
       subtotal: input.subtotal,
       total_amount: input.subtotal,
       notes: input.notes,
+      idempotency_key: input.idempotencyKey ?? null,
       created_at: timestamp,
       updated_at: timestamp,
       items: input.items.map((item, index) => ({
@@ -589,6 +598,73 @@ export const localDriver: CatalogDriver = {
     };
     writeOrders([order, ...orders]);
     return order;
+  },
+
+  async findOrderByIdempotencyKey(key: string): Promise<Order | null> {
+    if (!key) return null;
+    return readOrders().find((order) => order.idempotency_key === key) ?? null;
+  },
+
+  async getOrderByRazorpayOrderId(razorpayOrderId: string): Promise<Order | null> {
+    if (!razorpayOrderId) return null;
+    return (
+      readOrders().find((order) => order.razorpay_order_id === razorpayOrderId) ??
+      null
+    );
+  },
+
+  async attachPaymentDetails(orderId: string, details: PaymentDetailsInput): Promise<void> {
+    const orders = readOrders();
+    const idx = orders.findIndex((order) => order.id === orderId);
+    if (idx < 0) throw new Error("Order not found");
+    const current = orders[idx];
+    orders[idx] = {
+      ...current,
+      status: current.payment_status === "paid" ? current.status : "pending",
+      payment_status: current.payment_status === "paid" ? current.payment_status : "pending",
+      razorpay_order_id: details.razorpayOrderId,
+      customer_email: details.customerEmail ?? current.customer_email ?? null,
+      shipping_address: details.shippingAddress ?? current.shipping_address,
+      shipping_pincode: details.shippingPincode ?? current.shipping_pincode ?? null,
+      shipping_fee_paise: details.shippingFeePaise,
+      discount_paise: details.discountPaise,
+      total_amount: details.totalAmount,
+      updated_at: now(),
+    };
+    writeOrders(orders);
+  },
+
+  async markPaymentFailed(orderId: string): Promise<void> {
+    const orders = readOrders();
+    const idx = orders.findIndex((order) => order.id === orderId);
+    if (idx < 0) return;
+    orders[idx] = {
+      ...orders[idx],
+      status: "payment_failed",
+      payment_status: "failed",
+      updated_at: now(),
+    };
+    writeOrders(orders);
+  },
+
+  async confirmPayment(input: PaymentConfirmationInput): Promise<Order | null> {
+    const orders = readOrders();
+    const idx = orders.findIndex(
+      (order) => order.razorpay_order_id === input.razorpayOrderId,
+    );
+    if (idx < 0) return null;
+    const current = orders[idx];
+    if (current.payment_status === "paid") return current;
+    orders[idx] = {
+      ...current,
+      razorpay_payment_id: input.razorpayPaymentId,
+      payment_status: "paid",
+      status: "confirmed",
+      payment_method: input.paymentMethod ?? current.payment_method ?? null,
+      updated_at: now(),
+    };
+    writeOrders(orders);
+    return orders[idx];
   },
 
   async updateOrderStatus(id, status: OrderStatus): Promise<Order> {

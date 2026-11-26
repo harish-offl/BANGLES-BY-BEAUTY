@@ -13,7 +13,7 @@ interface RazorpayWebhookEvent {
   event: string;
   payload: {
     order?: { entity: { id: string; amount: number; currency: string; status: string } };
-    payment?: { entity: { id: string; order_id: string; amount: number; currency: string; status: string } };
+    payment?: { entity: { id: string; order_id: string; amount: number; currency: string; status: string; method?: string } };
   };
 }
 
@@ -72,10 +72,13 @@ export async function POST(request: Request) {
 
   let newStatus: "paid" | "failed" | "refunded" | "partially_refunded" | null = null;
   const eventType = event.event;
+  let paymentMethod: string | null = null;
   if (eventType === "payment.captured" || eventType === "order.paid") {
     newStatus = "paid";
+    paymentMethod = paymentEntity?.method ?? null;
   } else if (eventType === "payment.failed") {
     newStatus = "failed";
+    paymentMethod = paymentEntity?.method ?? null;
   }
 
   if (newStatus && internalOrderId) {
@@ -87,6 +90,10 @@ export async function POST(request: Request) {
         payment_status: newStatus,
         razorpay_payment_id:
           newStatus === "paid" && razorpayPaymentId ? razorpayPaymentId : undefined,
+        payment_method:
+          newStatus === "paid" || newStatus === "failed"
+            ? paymentMethod
+            : undefined,
         status: newStatus === "paid" ? "confirmed" : newStatus,
         updated_at: new Date().toISOString(),
       })

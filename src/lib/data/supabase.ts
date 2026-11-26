@@ -28,6 +28,8 @@ import type {
 
 import type {
   CatalogDriver,
+  PaymentConfirmationInput,
+  PaymentDetailsInput,
   ProductColourInput,
   ProductVariantInput,
 } from "./driver";
@@ -712,6 +714,7 @@ export const supabaseDriver: CatalogDriver = {
       .from("orders")
       .insert({
         customer_id: input.customerId,
+        idempotency_key: input.idempotencyKey ?? null,
         customer_name: input.customerName,
         customer_email: input.customerEmail ?? null,
         customer_phone: input.customerPhone,
@@ -744,10 +747,104 @@ export const supabaseDriver: CatalogDriver = {
         line_total: item.unitPrice * item.quantity,
       }));
       const { error: itemsError } = await supabase.from("order_items").insert(rows);
-      if (itemsError) throw new Error(itemsError.message);
+      if (itemsError) {
+        await supabase.from("orders").delete().eq("id", order.id);
+        throw new Error(itemsError.message);
+      }
     }
 
     return order;
+  },
+
+  async findOrderByIdempotencyKey(key: string): Promise<Order | null> {
+    if (!key) return null;
+    const { getServiceRoleClient } = await import("@/lib/supabase/service-role");
+    const supabase = getServiceRoleClient();
+    const { data, error } = await supabase
+      .from("orders")
+      .select("*, items:order_items(*)")
+      .eq("idempotency_key", key)
+      .maybeSingle();
+    if (error) throw new Error(`Failed to look up order: ${error.message}`);
+    return (data as Order) ?? null;
+  },
+
+  async getOrderByRazorpayOrderId(razorpayOrderId: string): Promise<Order | null> {
+    if (!razorpayOrderId) return null;
+    const { getServiceRoleClient } = await import("@/lib/supabase/service-role");
+    const supabase = getServiceRoleClient();
+    const { data, error } = await supabase
+      .from("orders")
+      .select("*, items:order_items(*)")
+      .eq("razorpay_order_id", razorpayOrderId)
+      .maybeSingle();
+    if (error) throw new Error(`Failed to look up order: ${error.message}`);
+    return (data as Order) ?? null;
+  },
+
+  async attachPaymentDetails(orderId: string, details: PaymentDetailsInput): Promise<void> {
+    const { getServiceRoleClient } = await import("@/lib/supabase/service-role");
+    const supabase = getServiceRoleClient();
+    const { error } = await supabase
+      .from("orders")
+      .update({
+        razorpay_order_id: details.razorpayOrderId,
+        payment_status: "pending",
+        status: "pending",
+        customer_email: details.customerEmail ?? null,
+        shipping_address: details.shippingAddress ?? null,
+        shipping_pincode: details.shippingPincode ?? null,
+        shipping_fee_paise: details.shippingFeePaise,
+        discount_paise: details.discountPaise,
+        total_amount: details.totalAmount,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", orderId);
+    if (error) throw new Error(`Failed to save payment details: ${error.message}`);
+  },
+
+  async markPaymentFailed(orderId: string): Promise<void> {
+    const { getServiceRoleClient } = await import("@/lib/supabase/service-role");
+    const supabase = getServiceRoleClient();
+    const { error } = await supabase
+      .from("orders")
+      .update({
+        status: "payment_failed",
+        payment_status: "failed",
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", orderId);
+    if (error) throw new Error(`Failed to mark payment failed: ${error.message}`);
+  },
+
+  async confirmPayment(input: PaymentConfirmationInput): Promise<Order | null> {
+    const { getServiceRoleClient } = await import("@/lib/supabase/service-role");
+    const supabase = getServiceRoleClient();
+    const { data, error } = await supabase
+      .from("orders")
+      .update({
+        razorpay_payment_id: input.razorpayPaymentId,
+        payment_status: "paid",
+        status: "confirmed",
+        payment_method: input.paymentMethod ?? null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("razorpay_order_id", input.razorpayOrderId)
+      .in("payment_status", ["pending", "failed"])
+      .select("*, items:order_items(*)")
+      .maybeSingle();
+    if (error) throw new Error(`Failed to confirm payment: ${error.message}`);
+    if (data) return data as Order;
+
+    // Already processed by a webhook or a duplicate callback: return it so the
+    // caller can treat the payment as successful instead of reporting failure.
+    const { data: existing, error: existingError } = await supabase
+      .from("orders")
+      .select("*, items:order_items(*)")
+      .eq("razorpay_order_id", input.razorpayOrderId)
+      .maybeSingle();
+    if (existingError) return null;
+    return (existing as Order) ?? null;
   },
 
   async updateOrderStatus(id, status: OrderStatus): Promise<Order> {

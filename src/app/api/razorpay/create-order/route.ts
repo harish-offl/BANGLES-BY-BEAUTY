@@ -3,11 +3,11 @@ import { NextResponse } from "next/server";
 import { clientKey, rateLimit } from "@/lib/api/rate-limit";
 import { validateCartItems } from "@/lib/cart/validate";
 import { getCatalog } from "@/lib/data";
-import { createRazorpayOrder, isRazorpayConfigured } from "@/lib/razorpay/client";
+import { createRazorpayOrder, getRazorpayKeyId, isRazorpayConfigured } from "@/lib/razorpay/client";
 import { getShippingFee } from "@/lib/site";
 import { getCustomerIdentity } from "@/lib/auth/auth-utils";
 import { enquirySchema } from "@/lib/validation/enquiry";
-import { getServiceRoleClient } from "@/lib/supabase/service-role";
+import type { Order } from "@/types";
 
 export const dynamic = "force-dynamic";
 
@@ -85,7 +85,7 @@ async function handleCreateOrder(request: Request) {
     );
   }
 
-  const catalog = await getCatalog();
+  const catalog = getCatalog();
   const settings = await catalog.getSettings();
   const bodyTyped = body as CreateOrderBody;
   const customer = bodyTyped.customer ?? {};
@@ -107,6 +107,24 @@ async function handleCreateOrder(request: Request) {
       { status: 400 },
     );
   }
+  if (!/^[6-9]\d{9}$/.test(customerPhone.replace(/\D/g, "").slice(-10))) {
+    return NextResponse.json(
+      { error: "Enter a valid 10-digit Indian mobile number." },
+      { status: 400 },
+    );
+  }
+  if (!/^\d{6}$/.test(customerPincode)) {
+    return NextResponse.json(
+      { error: "Enter a valid 6-digit PIN code." },
+      { status: 400 },
+    );
+  }
+  if (customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) {
+    return NextResponse.json(
+      { error: "Enter a valid email address." },
+      { status: 400 },
+    );
+  }
 
   // Subtotal from authoritative server-side prices (never trust client totals).
   const subtotal = result.subtotal; // rupees, 2 dp
@@ -125,83 +143,133 @@ async function handleCreateOrder(request: Request) {
     return NextResponse.json({ error: "Order total must be greater than zero." }, { status: 400 });
   }
 
-  // 1. Internal order record (pending payment).
-  let order: { id: string; order_number: string };
-  try {
-  const created = await getCatalog().createOrder({
-    customerId: customerIdentity?.userId ?? null,
-    customerName,
-    customerEmail,
-    customerPhone,
-    customerAddress: shippingAddress,
-    customerPincode,
-    customerState,
-    notes: parsed.data.note ?? null,
-    currency: settings.currency,
-    subtotal,
-    items: purchasable.map((line) => ({
-      productId: line.productId,
-      productName: line.name,
-      variant: buildVariantLabel(line),
-      variantId: line.variantId,
-      colour: line.colour,
-      size: line.size,
-      quantity: line.quantity,
-      unitPrice: line.unitPrice ?? 0,
-    })),
-  });
-    order = { id: created.id, order_number: created.order_number };
-  } catch (err) {
-    console.error("Order creation error:", err instanceof Error ? err.message : err);
-    return NextResponse.json(
-      { error: "Could not create your order.", details: err instanceof Error ? err.message : String(err) },
-      { status: 500 },
-    );
+  // 1. Internal order record (pending payment). Persistence goes through the
+  // catalogue driver so local development and Supabase behave identically.
+  const idempotencyKey = parsed.data.idempotencyKey ?? null;
+  const orderItems = purchasable.map((line) => ({
+    productId: line.productId,
+    productName: line.name,
+    variant: buildVariantLabel(line),
+    variantId: line.variantId,
+    colour: line.colour,
+    size: line.size,
+    quantity: line.quantity,
+    unitPrice: line.unitPrice ?? 0,
+  }));
+
+  let order: Order;
+  const existingOrder = idempotencyKey
+    ? await catalog.findOrderByIdempotencyKey(idempotencyKey)
+    : null;
+
+  if (existingOrder) {
+    order = existingOrder;
+  } else {
+    try {
+      order = await catalog.createOrder({
+        customerId: customerIdentity?.userId ?? null,
+        idempotencyKey,
+        customerName,
+        customerEmail,
+        customerPhone,
+        customerAddress: shippingAddress,
+        customerPincode,
+        customerState,
+        notes: parsed.data.note ?? null,
+        currency: settings.currency,
+        subtotal,
+        items: orderItems,
+      });
+    } catch (err) {
+      console.error("Order creation error:", err instanceof Error ? err.message : err);
+      return NextResponse.json(
+        { error: "Could not create your order." },
+        { status: 500 },
+      );
+    }
   }
 
-  // 2. Razorpay order (server-side).
-  let razorpayOrder: { id: string; amount: number; currency: string };
-  try {
-    razorpayOrder = await createRazorpayOrder({
-      amountPaise: totalPaise,
-      currency: "INR",
-      receipt: order.order_number,
-      notes: {
-        internal_order_id: order.id,
-        customer_name: customerName ?? "",
-        customer_phone: customerPhone ?? "",
+  // The same checkout attempt already completed: send the customer to the
+  // confirmation page instead of charging them a second time.
+  if (order.payment_status === "paid") {
+    return NextResponse.json(
+      {
+        alreadyPaid: true,
+        orderId: order.id,
+        orderNumber: order.order_number,
+        razorpayOrderId: order.razorpay_order_id ?? null,
+        amount: totalPaise,
+        currency: "INR",
+        keyId: getRazorpayKeyId(),
+        internalOrderId: order.id,
       },
-    });
-  } catch (err) {
-    console.error("Razorpay order creation error:", err instanceof Error ? err.message : err);
-    return NextResponse.json(
-      { error: "Could not initialise payment.", details: err instanceof Error ? err.message : String(err) },
-      { status: 500 },
+      { headers: { "Cache-Control": "no-store" } },
     );
   }
 
-  // 3. Attach payment details to the internal order.
-  const supabase = getServiceRoleClient();
-  const { error: updateError } = await supabase
-    .from("orders")
-    .update({
-      razorpay_order_id: razorpayOrder.id,
-      payment_status: "pending",
-      customer_email: customerEmail ?? null,
-      shipping_address: shippingAddress ?? null,
-      shipping_pincode: customerPincode ?? null,
-      shipping_fee_paise: shippingFeePaise,
-      discount_paise: discountPaise,
-      total_amount: totalPaise / 100,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", order.id);
+  // 2. Razorpay order (server-side). Reuse an existing Razorpay order for the
+  // same internal order so a retry never creates a duplicate charge.
+  let razorpayOrder: { id: string; amount: number; currency: string };
+  if (order.razorpay_order_id) {
+    razorpayOrder = {
+      id: order.razorpay_order_id,
+      amount: totalPaise,
+      currency: "INR",
+    };
+  } else {
+    try {
+      razorpayOrder = await createRazorpayOrder({
+        amountPaise: totalPaise,
+        currency: "INR",
+        receipt: order.order_number,
+        notes: {
+          internal_order_id: order.id,
+          customer_name: customerName ?? "",
+          customer_phone: customerPhone ?? "",
+        },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Razorpay order creation failed";
+      console.error("Razorpay order creation error:", message);
+      try {
+        await catalog.markPaymentFailed(order.id);
+      } catch (markError) {
+        console.error(
+          "Could not mark order as payment failed:",
+          markError instanceof Error ? markError.message : markError,
+        );
+      }
+      return NextResponse.json(
+        {
+          error: "Payment could not be started. Please try again in a moment.",
+          details: process.env.NODE_ENV === "development" ? message : undefined,
+        },
+        { status: 502 },
+      );
+    }
 
-  if (updateError) {
-    return NextResponse.json(
-      { error: "Could not save payment details. Please try again." },
-      { status: 500 },
-    );
+    // 3. Attach payment details to the internal order.
+    try {
+      await catalog.attachPaymentDetails(order.id, {
+        razorpayOrderId: razorpayOrder.id,
+        customerEmail,
+        shippingAddress,
+        shippingPincode: customerPincode,
+        shippingFeePaise,
+        discountPaise,
+        totalAmount: totalPaise / 100,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not save payment details";
+      console.error("Save payment details error:", message);
+      return NextResponse.json(
+        {
+          error: "Could not save payment details. Please try again.",
+          details: process.env.NODE_ENV === "development" ? message : undefined,
+        },
+        { status: 500 },
+      );
+    }
   }
 
   return NextResponse.json(
@@ -209,7 +277,7 @@ async function handleCreateOrder(request: Request) {
       razorpayOrderId: razorpayOrder.id,
       amount: razorpayOrder.amount,
       currency: razorpayOrder.currency,
-      keyId: process.env.RAZORPAY_KEY_ID ?? null,
+      keyId: getRazorpayKeyId(),
       orderNumber: order.order_number,
       internalOrderId: order.id,
     },

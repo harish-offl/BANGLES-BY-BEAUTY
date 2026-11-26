@@ -186,24 +186,47 @@ begin
                updated_at = timezone('utc', now())
          where id = v_product_id;
       else
-        insert into public.products (
-          id, category_id, name, slug, description, sku, price, compare_at_price,
-          stock_quantity, primary_image_url, colours, colour_images, is_active,
-          is_featured, is_new_arrival, seo_title, seo_description, legacy_id,
-          legacy_image_source, sort_index
-        ) values (
-          v_product_id, v_category_id, v_name, v_slug, coalesce(v_legacy.description, ''),
-          v_sku, coalesce(v_legacy.price, 0), v_legacy.compare_at_price, null,
-          v_image_url, array[v_colour.name],
-          jsonb_build_array(
-            jsonb_build_object('colour', v_colour.name, 'image_url', v_image_url)
-          ),
-          true, coalesce(v_legacy.is_featured, false),
-          coalesce(v_legacy.is_new_arrival, false), v_legacy.seo_title,
-          v_legacy.seo_description, v_legacy.legacy_id,
-          v_legacy.legacy_image_source,
-          coalesce(v_legacy.sort_index, 0) + coalesce(v_colour.sort_order, 0)
-        );
+        -- Guard against a pre-existing row with the fixed id (from seed.sql
+        -- or a previous partial migration run), which would violate
+        -- products_pkey on insert.
+        select id into v_existing_id
+        from public.products
+        where id = v_product_id
+        limit 1;
+
+        if v_existing_id is not null then
+          v_product_id := v_existing_id;
+
+          update public.products
+             set category_id = v_category_id,
+                 colours = array[v_colour.name],
+                 colour_images = jsonb_build_array(
+                   jsonb_build_object('colour', v_colour.name, 'image_url', v_image_url)
+                 ),
+                 primary_image_url = coalesce(nullif(primary_image_url, ''), v_image_url),
+                 is_active = true,
+                 updated_at = timezone('utc', now())
+           where id = v_product_id;
+        else
+          insert into public.products (
+            id, category_id, name, slug, description, sku, price, compare_at_price,
+            stock_quantity, primary_image_url, colours, colour_images, is_active,
+            is_featured, is_new_arrival, seo_title, seo_description, legacy_id,
+            legacy_image_source, sort_index
+          ) values (
+            v_product_id, v_category_id, v_name, v_slug, coalesce(v_legacy.description, ''),
+            v_sku, coalesce(v_legacy.price, 0), v_legacy.compare_at_price, null,
+            v_image_url, array[v_colour.name],
+            jsonb_build_array(
+              jsonb_build_object('colour', v_colour.name, 'image_url', v_image_url)
+            ),
+            true, coalesce(v_legacy.is_featured, false),
+            coalesce(v_legacy.is_new_arrival, false), v_legacy.seo_title,
+            v_legacy.seo_description, v_legacy.legacy_id,
+            v_legacy.legacy_image_source,
+            coalesce(v_legacy.sort_index, 0) + coalesce(v_colour.sort_order, 0)
+          );
+        end if;
       end if;
 
       insert into public.category_products (category_id, product_id, sort_order)

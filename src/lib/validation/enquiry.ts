@@ -20,6 +20,7 @@ export const enquiryItemSchema = z.object({
 export const enquirySchema = z.object({
   items: z.array(enquiryItemSchema).min(1, "Your bag is empty").max(50),
   note: z.string().trim().max(500).nullable().default(null),
+  idempotencyKey: z.string().trim().regex(/^[A-Za-z0-9_-]{16,128}$/).optional(),
 });
 
 export type EnquiryValues = z.infer<typeof enquirySchema>;

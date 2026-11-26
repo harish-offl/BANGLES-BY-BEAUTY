@@ -80,6 +80,7 @@ export interface OrderItemInput {
 
 export interface OrderInput {
   customerId: string | null;
+  idempotencyKey?: string | null;
   customerName: string | null;
   customerEmail: string | null;
   customerPhone: string | null;
@@ -90,6 +91,23 @@ export interface OrderInput {
   currency: string;
   subtotal: number;
   items: OrderItemInput[];
+}
+
+/** Razorpay order details attached to an internal order before payment. */
+export interface PaymentDetailsInput {
+  razorpayOrderId: string;
+  customerEmail: string | null;
+  shippingAddress: string | null;
+  shippingPincode: string | null;
+  shippingFeePaise: number;
+  discountPaise: number;
+  totalAmount: number;
+}
+
+export interface PaymentConfirmationInput {
+  razorpayOrderId: string;
+  razorpayPaymentId: string;
+  paymentMethod?: string | null;
 }
 
 export interface CatalogDriver {
@@ -158,6 +176,24 @@ export interface CatalogDriver {
   getOrderById(id: string): Promise<Order | null>;
   createOrder(input: OrderInput): Promise<Order>;
   updateOrderStatus(id: string, status: OrderStatus): Promise<Order>;
+
+  /** Finds an order previously created for the same checkout attempt. */
+  findOrderByIdempotencyKey(key: string): Promise<Order | null>;
+
+  /** Finds an order by the Razorpay order id stored at checkout. */
+  getOrderByRazorpayOrderId(razorpayOrderId: string): Promise<Order | null>;
+
+  /** Persists Razorpay order details on the internal order before payment. */
+  attachPaymentDetails(orderId: string, details: PaymentDetailsInput): Promise<void>;
+
+  /** Marks a failed payment attempt without deleting the internal order. */
+  markPaymentFailed(orderId: string): Promise<void>;
+
+  /**
+   * Idempotently transitions an order from pending to paid. Returns the order
+   * when it is (or already was) paid, or null when no matching order exists.
+   */
+  confirmPayment(input: PaymentConfirmationInput): Promise<Order | null>;
 
   /**
    * Admin-driven order lifecycle update. Validates the transition, persists

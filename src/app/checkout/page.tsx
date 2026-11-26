@@ -2,7 +2,7 @@
 
 export const dynamic = "force-dynamic";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 
@@ -59,6 +59,8 @@ interface CreateOrderResponse {
   keyId: string | null;
   orderNumber: string;
   internalOrderId: string;
+  alreadyPaid?: boolean;
+  orderId?: string;
 }
 
 interface RazorpayHandlerResponse {
@@ -80,6 +82,7 @@ export default function CheckoutPage() {
   const [error, setError] = useState<string | null>(null);
   const [razorpayReady, setRazorpayReady] = useState(false);
   const [order, setOrder] = useState<CreateOrderResponse | null>(null);
+  const idempotencyKey = useRef<string | null>(null);
 
   const [form, setForm] = useState({
     name: "",
@@ -129,10 +132,26 @@ export default function CheckoutPage() {
   }, []);
 
   async function createOrder() {
+    if (submitting || order) return;
+    if (!idempotencyKey.current) {
+      const suffix =
+        typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID().replace(/-/g, "")
+          : Array.from(crypto.getRandomValues(new Uint32Array(4)), (value) =>
+              value.toString(16),
+            ).join("");
+      idempotencyKey.current = `checkout_${suffix}`;
+    }
     setError(null);
     const pincode = form.pincode.trim();
     if (!/^\d{6}$/.test(pincode)) {
       setError("Enter a valid 6-digit PIN code.");
+      return;
+    }
+    const phoneDigits = form.phone.replace(/\D/g, "");
+    const indianPhone = phoneDigits.startsWith("91") ? phoneDigits.slice(-10) : phoneDigits;
+    if (!/^[6-9]\d{9}$/.test(indianPhone)) {
+      setError("Enter a valid 10-digit Indian mobile number.");
       return;
     }
     const deliveryAddress = form.address.trim();
@@ -149,6 +168,7 @@ export default function CheckoutPage() {
             size: l.size,
             colour: l.colour,
           })),
+          idempotencyKey: idempotencyKey.current,
           customer: {
             name: form.name,
             email: form.email,
@@ -160,6 +180,11 @@ export default function CheckoutPage() {
         }),
       });
       const data = (await res.json()) as CreateOrderResponse & { error?: string };
+      if (data.alreadyPaid && data.orderId) {
+        toast.info("This order is already confirmed. Opening your order confirmation.");
+        router.push(`/order-success/${data.orderId}`);
+        return;
+      }
       if (!res.ok || !data.razorpayOrderId) {
         throw new Error(data.error || "Could not create order.");
       }
@@ -176,7 +201,7 @@ export default function CheckoutPage() {
     const isIOS = /iPad|iPhone|iPod/.test(navigator.platform) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
     const options: Record<string, unknown> = {
       key: order.keyId,
-      amount: Math.round(total * 100),
+      amount: order.amount,
       currency: "INR",
       name: "Bangles by Beauty",
       description: `Order ${order.orderNumber}`,
@@ -226,9 +251,27 @@ export default function CheckoutPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as { orderId?: string; error?: string };
-      if (!res.ok) throw new Error(data.error || "Verification failed.");
+      const data = (await res.json()) as { orderId?: string; error?: string; recovered?: boolean };
+      if (!res.ok) {
+        // Distinguish database/persistence errors from payment failures so the
+        // customer is never told to retry a payment that may already have
+        // succeeded.
+        if (res.status === 500 && data.error?.includes("Could not save")) {
+          throw new Error(
+            "We received your payment response, but order confirmation is pending. Please contact support.",
+          );
+        }
+        if (res.status === 404) {
+          throw new Error("Payment could not be matched to an order. Please contact support.");
+        }
+        throw new Error(data.error || "Verification failed.");
+      }
       if (data.orderId) {
+        if (data.recovered) {
+          toast.info("Your payment was already recorded. Opening your order confirmation.");
+        } else {
+          toast.success("Payment completed successfully!");
+        }
         router.push(`/order-success/${data.orderId}`);
       }
     } catch (err) {
@@ -370,7 +413,7 @@ export default function CheckoutPage() {
               {submitting ? (
                 <span className="flex items-center gap-2">
                   <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-                  Creating order...
+                  Placing your order...
                 </span>
               ) : (
                 "Create order"

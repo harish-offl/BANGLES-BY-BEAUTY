@@ -23,7 +23,6 @@ const PRIMARY_NAV = [
   { href: "/shop", label: "Shop" },
   { href: "/track-order", label: "Track Order" },
   { href: "/collections", label: "Collections" },
-  { href: "/gallery", label: "Gallery" },
   { href: "/about", label: "About" },
   { href: "/customize", label: "Customize" },
   { href: "/contact", label: "Contact" },

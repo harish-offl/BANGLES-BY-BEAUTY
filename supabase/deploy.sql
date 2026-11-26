@@ -1891,24 +1891,47 @@ begin
                updated_at = timezone('utc', now())
          where id = v_product_id;
       else
-        insert into public.products (
-          id, category_id, name, slug, description, sku, price, compare_at_price,
-          stock_quantity, primary_image_url, colours, colour_images, is_active,
-          is_featured, is_new_arrival, seo_title, seo_description, legacy_id,
-          legacy_image_source, sort_index
-        ) values (
-          v_product_id, v_category_id, v_name, v_slug, coalesce(v_legacy.description, ''),
-          v_sku, coalesce(v_legacy.price, 0), v_legacy.compare_at_price, null,
-          v_image_url, array[v_colour.name],
-          jsonb_build_array(
-            jsonb_build_object('colour', v_colour.name, 'image_url', v_image_url)
-          ),
-          true, coalesce(v_legacy.is_featured, false),
-          coalesce(v_legacy.is_new_arrival, false), v_legacy.seo_title,
-          v_legacy.seo_description, v_legacy.legacy_id,
-          v_legacy.legacy_image_source,
-          coalesce(v_legacy.sort_index, 0) + coalesce(v_colour.sort_order, 0)
-        );
+        -- Guard against a pre-existing row with the fixed id (from seed.sql
+        -- or a previous partial migration run), which would violate
+        -- products_pkey on insert.
+        select id into v_existing_id
+        from public.products
+        where id = v_product_id
+        limit 1;
+
+        if v_existing_id is not null then
+          v_product_id := v_existing_id;
+
+          update public.products
+             set category_id = v_category_id,
+                 colours = array[v_colour.name],
+                 colour_images = jsonb_build_array(
+                   jsonb_build_object('colour', v_colour.name, 'image_url', v_image_url)
+                 ),
+                 primary_image_url = coalesce(nullif(primary_image_url, ''), v_image_url),
+                 is_active = true,
+                 updated_at = timezone('utc', now())
+           where id = v_product_id;
+        else
+          insert into public.products (
+            id, category_id, name, slug, description, sku, price, compare_at_price,
+            stock_quantity, primary_image_url, colours, colour_images, is_active,
+            is_featured, is_new_arrival, seo_title, seo_description, legacy_id,
+            legacy_image_source, sort_index
+          ) values (
+            v_product_id, v_category_id, v_name, v_slug, coalesce(v_legacy.description, ''),
+            v_sku, coalesce(v_legacy.price, 0), v_legacy.compare_at_price, null,
+            v_image_url, array[v_colour.name],
+            jsonb_build_array(
+              jsonb_build_object('colour', v_colour.name, 'image_url', v_image_url)
+            ),
+            true, coalesce(v_legacy.is_featured, false),
+            coalesce(v_legacy.is_new_arrival, false), v_legacy.seo_title,
+            v_legacy.seo_description, v_legacy.legacy_id,
+            v_legacy.legacy_image_source,
+            coalesce(v_legacy.sort_index, 0) + coalesce(v_colour.sort_order, 0)
+          );
+        end if;
       end if;
 
       insert into public.category_products (category_id, product_id, sort_order)
@@ -2054,6 +2077,100 @@ comment on column public.orders.payment_status is
 
 comment on table public.order_status_history is
   'Append-only order lifecycle audit trail. Every admin status change records the previous and new status, courier metadata, customer message and internal note.';
+
+-- 0025_order_pincode_and_email.sql
+-- Ensure the dedicated `shipping_pincode` (text, preserves leading zeroes) and
+-- `customer_email` columns exist on the orders table. Additive and idempotent:
+-- never deletes or rewrites an existing order row.
+
+alter table public.orders
+  add column if not exists shipping_pincode text;
+
+alter table public.orders
+  add column if not exists customer_email text;
+
+create index if not exists orders_shipping_pincode_idx
+  on public.orders (shipping_pincode);
+
+comment on column public.orders.shipping_pincode is
+  'Delivery PIN code stored as text so leading zeroes are preserved.';
+
+comment on column public.orders.customer_email is
+  'Customer email address captured at checkout.';
+
+comment on column public.orders.status is
+  'Fulfilment status: pending, confirmed, processing (Packing), shipped, out_for_delivery, delivered, plus exception states.';
+
+comment on column public.orders.payment_status is
+  'Payment status: pending, authorized, paid, failed, refund_initiated, refunded, partially_refunded. Separate from fulfilment status.';
+
+-- 0026_razorpay_payment_method.sql
+--
+-- Adds `payment_method` to the orders table so the Razorpay payment method
+-- (card, upi, netbanking, wallet, etc.) can be recorded alongside the payment
+-- id and signature. Additive and idempotent: never deletes or rewrites an
+-- existing order row.
+--
+-- Also refreshes the `payment_status` check constraint so every value used by
+-- the application (`pending`, `authorized`, `paid`, `failed`, `refund_initiated`,
+-- `refunded`, `partially_refunded`) is accepted.
+
+alter table public.orders
+  add column if not exists payment_method text;
+
+-- Rebuild the payment_status check constraint to include every application
+-- value. Safe to re-run: existing constraints with the same definition are
+-- replaced; `NOT VALID` avoids re-checking legacy rows.
+do $$
+declare
+  constraint_row record;
+begin
+  for constraint_row in
+    select conname
+    from pg_constraint
+    where conrelid = 'public.orders'::regclass
+      and contype = 'c'
+      and pg_get_constraintdef(oid) ilike '%payment_status%'
+  loop
+    execute format('alter table public.orders drop constraint %I', constraint_row.conname);
+  end loop;
+end $$;
+
+alter table public.orders
+  add constraint orders_payment_status_check
+  check (
+    payment_status in (
+      'pending',
+      'authorized',
+      'paid',
+      'failed',
+      'refund_initiated',
+      'refunded',
+      'partially_refunded'
+    )
+  ) not valid;
+
+create index if not exists orders_payment_method_idx
+  on public.orders (payment_method);
+
+comment on column public.orders.payment_method is
+  'Razorpay payment method (card, upi, netbanking, wallet, etc.) captured from the payment record.';
+
+-- Checkout idempotency: ensure retries from a network timeout or double click
+-- reuse the same internal order instead of creating duplicate records.
+--
+-- Additive and safe to re-run. Existing customer data is unchanged.
+
+alter table public.orders
+  add column if not exists idempotency_key text;
+
+create unique index if not exists orders_idempotency_key_key
+  on public.orders (idempotency_key)
+  where idempotency_key is not null;
+
+create index if not exists orders_idempotency_key_idx
+  on public.orders (idempotency_key)
+  where idempotency_key is not null;
 
 -- seed.sql
 -- Generated by scripts/generate-seed.mjs — do not edit by hand.

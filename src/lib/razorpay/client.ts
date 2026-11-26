@@ -27,10 +27,31 @@ export interface RazorpayOrder {
 
 let client: Razorpay | null = null;
 
+/**
+ * Reads a credential from the environment and trims surrounding whitespace.
+ * A stray newline or space in a Vercel environment variable otherwise breaks
+ * the HTTP Basic header and Razorpay responds with 401.
+ */
+function credential(...names: string[]): string | null {
+  for (const name of names) {
+    const value = process.env[name];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
+}
+
+export function getRazorpayKeyId(): string | null {
+  return credential("RAZORPAY_KEY_ID", "NEXT_PUBLIC_RAZORPAY_KEY_ID");
+}
+
+export function getRazorpayKeySecret(): string | null {
+  return credential("RAZORPAY_KEY_SECRET");
+}
+
 export function getRazorpayClient(): Razorpay {
   if (client) return client;
-  const keyId = process.env.RAZORPAY_KEY_ID;
-  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  const keyId = getRazorpayKeyId();
+  const keySecret = getRazorpayKeySecret();
   if (!keyId || !keySecret) {
     throw new Error(
       "Razorpay is not configured. Set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET on the server.",
@@ -41,7 +62,7 @@ export function getRazorpayClient(): Razorpay {
 }
 
 export function isRazorpayConfigured(): boolean {
-  return Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET);
+  return Boolean(getRazorpayKeyId() && getRazorpayKeySecret());
 }
 
 export interface CreateOrderResult extends RazorpayOrder {
@@ -49,20 +70,70 @@ export interface CreateOrderResult extends RazorpayOrder {
 }
 
 export async function createRazorpayOrder(input: RazorpayOrderInput): Promise<CreateOrderResult> {
-  const razorpay = getRazorpayClient();
-  const order = await razorpay.orders.create({
-    amount: input.amountPaise,
-    currency: input.currency ?? "INR",
-    receipt: input.receipt,
-    notes: input.notes,
-  });
+  const keyId = getRazorpayKeyId();
+  const keySecret = getRazorpayKeySecret();
+  if (!keyId || !keySecret) {
+    throw new Error("Razorpay credentials are not configured.");
+  }
+  if (!Number.isInteger(input.amountPaise) || input.amountPaise < 100) {
+    throw new Error(`Invalid Razorpay order amount: ${input.amountPaise}.`);
+  }
+
+  const currency = input.currency ?? "INR";
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12_000);
+
+  let response: Response;
+  try {
+    response = await fetch("https://api.razorpay.com/v1/orders", {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString("base64")}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        amount: input.amountPaise,
+        currency,
+        receipt: input.receipt.slice(0, 40),
+        notes: input.notes,
+      }),
+      signal: controller.signal,
+      cache: "no-store",
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new Error("Razorpay timed out.");
+    }
+    throw new Error("Razorpay could not be reached.");
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  const body = await response.json().catch(() => null) as
+    | { id?: string; amount?: number; currency?: string; status?: string; receipt?: string }
+    | { error?: { code?: string; description?: string } }
+    | null;
+
+  if (!response.ok) {
+    const providerError = body && "error" in body ? body.error : null;
+    throw new Error(
+      providerError?.description
+        ? `Razorpay rejected the order: ${providerError.description}`
+        : `Razorpay rejected the order (${response.status}).`,
+    );
+  }
+
+  if (!body || !("id" in body) || !body.id) {
+    throw new Error("Razorpay returned an invalid order.");
+  }
+  const order = body as { id: string; amount: number; currency: string; status: string; receipt: string | null };
   return {
     id: order.id,
     amount: Number(order.amount),
     currency: order.currency,
-    status: order.status,
+    status: order.status ?? "created",
     receipt: order.receipt ?? null,
-    keyId: process.env.RAZORPAY_KEY_ID ?? null,
+    keyId,
   };
 }
 
@@ -77,34 +148,38 @@ export interface VerifyPaymentInput {
  * `${razorpay_order_id}|${razorpay_payment_id}` with the key secret.
  */
 export function verifyPaymentSignature(input: VerifyPaymentInput): boolean {
-  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  const keySecret = getRazorpayKeySecret();
   if (!keySecret) return false;
-  const body = `${input.razorpay_order_id}|${input.razorpay_payment_id}`;
-  const expected = crypto
-    .createHmac("sha256", keySecret)
-    .update(body)
-    .digest("hex");
-  return crypto.timingSafeEqual(
-    Buffer.from(expected, "hex"),
-    Buffer.from(input.razorpay_signature, "hex"),
-  );
+  try {
+    const body = `${input.razorpay_order_id}|${input.razorpay_payment_id}`;
+    const expected = crypto
+      .createHmac("sha256", keySecret)
+      .update(body)
+      .digest("hex");
+    const provided = Buffer.from(input.razorpay_signature, "hex");
+    const expectedBuffer = Buffer.from(expected, "hex");
+    if (provided.length !== expectedBuffer.length) return false;
+    return crypto.timingSafeEqual(expectedBuffer, provided);
+  } catch {
+    return false;
+  }
 }
 
 export function verifyWebhookSignature(
   body: string | Buffer,
   signature: string,
 ): boolean {
-  const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+  const secret = credential("RAZORPAY_WEBHOOK_SECRET");
   if (!secret) return false;
   try {
     const expected = crypto
       .createHmac("sha256", secret)
       .update(body)
       .digest("hex");
-    return crypto.timingSafeEqual(
-      Buffer.from(expected, "hex"),
-      Buffer.from(signature, "hex"),
-    );
+    const expectedBuffer = Buffer.from(expected, "hex");
+    const provided = Buffer.from(signature, "hex");
+    if (provided.length !== expectedBuffer.length) return false;
+    return crypto.timingSafeEqual(expectedBuffer, provided);
   } catch {
     return false;
   }
